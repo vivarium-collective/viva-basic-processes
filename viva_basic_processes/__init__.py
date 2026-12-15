@@ -30,8 +30,26 @@ except ImportError:  # pragma: no cover - sympy is a base dep, but stay defensiv
 # (matplotlib). Import them here for convenience, but stay importable without
 # matplotlib installed — the helpers raise a clear error only when called.
 from viva_basic_processes.plotting import plot_timeseries, plot_single_eval
+from viva_basic_processes.ensemble import (
+    CellRunStep,
+    EnsembleGatherStep,
+    build_ensemble,
+    run_ensemble,
+    run_cell,
+    expand_sweep,
+    reduce_series,
+    cell_id,
+)
 
 __all__ = [
+    "CellRunStep",
+    "EnsembleGatherStep",
+    "build_ensemble",
+    "run_ensemble",
+    "run_cell",
+    "expand_sweep",
+    "reduce_series",
+    "cell_id",
     "Clock",
     "register_clock",
     "clock_node",
