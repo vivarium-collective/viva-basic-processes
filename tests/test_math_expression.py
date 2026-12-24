@@ -85,3 +85,87 @@ def test_nonlinear_with_param():
     )
     end = _run({'x': float(math.pi / 2), 'y': 0.0}, node)
     assert end['y'] == pytest.approx(2.0)
+
+
+def _spelled(text):
+    """``text`` built from character codes: no quote, dot or bracket appears in the expression."""
+    return "+".join(f"chr({ord(c)})" for c in text)
+
+
+@pytest.mark.parametrize("expr", [
+    "().__class__.__bases__[0]",
+    "__import__('os')",
+    "'a'",
+    "x[0]",
+    "os.system('true')",
+    "lambda: 1",
+    "eval(x)",
+    "a*0 + eval(" + _spelled("len('abcd') * 1000") + ")",
+    "exec(x)",
+    "chr(97)",
+    "getattr(x, y)",
+    "x(1)",
+    "(x)(1)",
+    "2(x)",
+    "Symbol(x)",
+])
+def test_anything_but_arithmetic_and_listed_functions_is_refused_unparsed(expr, monkeypatch):
+    from viva_basic_processes import math_expression as mod
+
+    parsed = []
+    monkeypatch.setattr(mod, "parse_expr", lambda *a, **k: parsed.append(a))
+
+    with pytest.raises(ValueError, match="disallowed|unknown function|not a valid"):
+        MathExpressionStep({"expressions": [{"out": "y", "expr": expr}]}, allocate_core())
+    assert parsed == []
+
+
+@pytest.mark.parametrize("expr", [
+    "eval(x)",
+    "a*0 + eval(" + _spelled("len('abcd') * 1000") + ")",
+    "exec(x)",
+    "__import__(x)",
+    "len(x)",
+])
+def test_the_parser_cannot_reach_builtins_even_without_the_token_check(expr, monkeypatch):
+    from viva_basic_processes import math_expression as mod
+
+    monkeypatch.setattr(mod, "_validate_expression", lambda s: set())
+
+    with pytest.raises(NameError):
+        mod._parse(expr)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "math"])
+def test_every_listed_function_evaluates(backend):
+    from viva_basic_processes import math_expression as mod
+
+    for name in mod._FUNCTIONS:
+        args = "a, b" if name in {"atan2", "Min", "Max", "Mod", "pow"} else "a"
+        step = MathExpressionStep(
+            {"expressions": [{"out": "y", "expr": f"{name}({args})"}], "functions": backend}, allocate_core())
+        value = 1.5 if name == "acosh" else 0.5
+        result = step.update({port: value for port in step.inputs()})
+        assert math.isfinite(result["y"]), name
+
+
+def test_a_variable_may_share_a_name_with_a_sympy_function():
+    step = MathExpressionStep({"expressions": [{"out": "y", "expr": "beta*gamma + S - I"}]}, allocate_core())
+    assert set(step.inputs()) == {"beta", "gamma", "S", "I"}
+    assert step.update({"beta": 2.0, "gamma": 3.0, "S": 5.0, "I": 1.0})["y"] == pytest.approx(10.0)
+
+
+@pytest.mark.parametrize("backend", ["sympy", "mpmath", "os"])
+def test_only_numeric_backends_are_offered(backend):
+    with pytest.raises(ValueError, match="functions"):
+        MathExpressionStep({"expressions": [{"out": "y", "expr": "sin(a)"}], "functions": backend}, allocate_core())
+
+
+def test_ordinary_expressions_still_work_through_the_gate():
+    node = _step_node(
+        [{"out": "z", "expr": "sin(a) + b*2 - (c/3)**2 + pi - pi"}],
+        inputs={"a": ["a"], "b": ["b"], "c": ["c"]},
+        outputs={"z": ["z"]},
+    )
+    end = _run({"a": 0.0, "b": 2.0, "c": 3.0, "z": 0.0}, node)
+    assert end["z"] == pytest.approx(4.0 - 1.0)

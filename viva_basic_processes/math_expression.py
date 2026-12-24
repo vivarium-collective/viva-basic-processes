@@ -9,12 +9,84 @@ cycles raise a ``ValueError`` with a dependency hint.
 
 Pure process-bigraph + SymPy; no plotting or I/O. Auto-registers into any
 workspace ``core`` via bigraph-schema package discovery.
+
+An expression is arithmetic over names and numbers, calling only the functions in ``_FUNCTIONS``. It is config,
+so it is treated as untrusted: SymPy's parser evaluates its input as Python, so it is given a namespace that holds
+those functions and the constants ``pi`` and ``E``, with no Python builtins. ``_validate_expression`` also checks
+each string's tokens before SymPy sees it, to refuse anything else with a plain message. Any other name is a
+variable and becomes an input port.
 """
 from __future__ import annotations
 
+import io
+import keyword
+import tokenize
+
 import sympy as sp
+from sympy.parsing.sympy_parser import parse_expr
 
 from process_bigraph import Step
+
+#: the only things an expression can call
+_FUNCTIONS = {
+    "sin": sp.sin, "cos": sp.cos, "tan": sp.tan, "asin": sp.asin, "acos": sp.acos, "atan": sp.atan,
+    "atan2": sp.atan2, "sinh": sp.sinh, "cosh": sp.cosh, "tanh": sp.tanh, "asinh": sp.asinh, "acosh": sp.acosh,
+    "atanh": sp.atanh, "exp": sp.exp, "log": sp.log, "ln": sp.log, "sqrt": sp.sqrt, "cbrt": sp.cbrt,
+    "log2": lambda x: sp.log(x, 2), "log10": lambda x: sp.log(x, 10), "log1p": lambda x: sp.log(1 + x),
+    "expm1": lambda x: sp.exp(x) - 1, "abs": sp.Abs, "Abs": sp.Abs, "sign": sp.sign, "floor": sp.floor,
+    "ceiling": sp.ceiling, "Min": sp.Min, "Max": sp.Max, "Mod": sp.Mod, "pow": sp.Pow,
+}
+_CONSTANTS = {"pi": sp.pi, "E": sp.E}
+#: what SymPy's parser writes around names and numbers; not usable as variable names
+_PARSER_NAMES = {"Symbol": sp.Symbol, "Integer": sp.Integer, "Float": sp.Float, "Rational": sp.Rational}
+#: ``sympy`` as a backend would parse a string input as code, so only numeric backends are offered
+_BACKENDS = ("numpy", "math")
+
+_ALLOWED_OPS = frozenset({"+", "-", "*", "/", "**", "(", ")", ","})
+_IGNORED_TOKENS = frozenset({tokenize.NEWLINE, tokenize.NL, tokenize.ENDMARKER, tokenize.ENCODING, tokenize.INDENT})
+
+
+def _validate_expression(expr_str: str) -> set[str]:
+    """Refuse anything but names, numbers, ``+ - * / ** ( ) ,`` and calls to ``_FUNCTIONS``; return those called."""
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(expr_str).readline))
+    except (tokenize.TokenError, SyntaxError) as e:
+        raise ValueError(f"not a valid expression: {expr_str!r}") from e
+    called: set[str] = set()
+    previous = None
+    for tok in tokens:
+        kind, text = tok.type, tok.string
+        if kind in _IGNORED_TOKENS:
+            continue
+        if kind == tokenize.OP:
+            if text not in _ALLOWED_OPS:
+                raise ValueError(f"disallowed operator {text!r} in expression: {expr_str!r}")
+            if text == "(" and previous is not None:
+                if previous.type == tokenize.NAME:
+                    if previous.string not in _FUNCTIONS:
+                        raise ValueError(f"unknown function {previous.string!r} in expression: {expr_str!r}")
+                    called.add(previous.string)
+                elif previous.type == tokenize.NUMBER or previous.string == ")":
+                    raise ValueError(f"disallowed call in expression: {expr_str!r}")
+        elif kind == tokenize.NAME:
+            if keyword.iskeyword(text):
+                raise ValueError(f"disallowed keyword {text!r} in expression: {expr_str!r}")
+            if text.startswith("_") or text in _PARSER_NAMES:
+                raise ValueError(f"disallowed name {text!r} in expression: {expr_str!r}")
+        elif kind != tokenize.NUMBER:
+            raise ValueError(f"disallowed token {text!r} in expression: {expr_str!r}")
+        previous = tok
+    return called
+
+
+def _parse(expr_str: str) -> sp.Expr:
+    """``expr_str`` as a SymPy expression, parsed where nothing but the functions it calls can be reached."""
+    called = _validate_expression(expr_str)
+    namespace = {"__builtins__": {}, **_PARSER_NAMES, **_CONSTANTS, **{name: _FUNCTIONS[name] for name in called}}
+    expr = parse_expr(expr_str, global_dict=namespace)
+    if not isinstance(expr, sp.Expr):
+        raise ValueError(f"not a single expression: {expr_str!r}")
+    return expr
 
 
 class MathExpressionStep(Step):
@@ -28,7 +100,7 @@ class MathExpressionStep(Step):
     params : dict[str, float], optional
         Named constants available to expressions without becoming input ports.
     functions : str, optional
-        SymPy ``lambdify`` backend module name (default ``"numpy"``).
+        ``lambdify`` backend: ``"numpy"`` (default) or ``"math"``.
     debug : bool, optional
         If True, prints inferred ports, dependency order, and compilation details.
 
@@ -56,6 +128,8 @@ class MathExpressionStep(Step):
 
         self._params = dict(cfg.get("params", {}))
         backend = cfg.get("functions", "numpy")
+        if backend not in _BACKENDS:
+            raise ValueError(f"config['functions'] must be one of {_BACKENDS}, not {backend!r}")
 
         # Validate + parse
         out_names = []
@@ -72,7 +146,7 @@ class MathExpressionStep(Step):
                 raise ValueError(f"Duplicate output name: '{out}'")
 
             try:
-                expr = sp.sympify(expr_str)
+                expr = _parse(expr_str)
             except Exception as e:
                 raise ValueError(f"Failed to parse expression for '{out}': {expr_str}\n{e}") from e
 
